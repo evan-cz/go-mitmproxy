@@ -104,6 +104,17 @@ type Response struct {
 	close bool // connection close
 }
 
+// FlowOptions holds settings that addons may change for one flow. The zero
+// value keeps the default behavior.
+type FlowOptions struct {
+	// SkipSSEParsing turns off SSE parsing for a text/event-stream response:
+	// no SSEData, no event storage and no SSEStart, SSEMessage or SSEEnd
+	// hooks. The response is still streamed and its bytes are forwarded
+	// unchanged. Set it in Requestheaders or Responseheaders, before the
+	// response body is read.
+	SkipSSEParsing bool
+}
+
 // flow
 type Flow struct {
 	Id          uuid.UUID
@@ -112,6 +123,9 @@ type Flow struct {
 	Response    *Response
 	WebSocket   *WebSocketData
 	SSE         *SSEData // Server-Sent Events data
+
+	// Options holds settings that addons may change for this flow.
+	Options FlowOptions
 
 	// https://docs.mitmproxy.org/stable/overview-features/#streaming
 	// 如果为 true，则不缓冲 Request.Body 和 Response.Body，且不进入之后的 Addon.Request 和 Addon.Response
