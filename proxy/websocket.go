@@ -142,8 +142,7 @@ func (h *webSocketHandler) handle(serverConn, clientConn net.Conn, f *Flow) erro
 	log.Debugf("Connecting to server: %s", serverURL)
 
 	// Dialer 会自动添加所有必需的 WebSocket 握手头
-	// 我们不传递 clientReq.Header，避免重复头的错误
-	serverWS, _, err := dialer.Dial(serverURL, nil)
+	serverWS, _, err := dialer.Dial(serverURL, cloneHeaderWithoutWSHopHeaders(clientReq.Header))
 	if err != nil {
 		log.Errorf("Failed to dial server: %v", err)
 		return err
@@ -163,7 +162,11 @@ func (h *webSocketHandler) handle(serverConn, clientConn net.Conn, f *Flow) erro
 		},
 	}
 
-	clientWS, err := upgrader.Upgrade(respWriter, clientReq, nil)
+	var clientResHeader http.Header
+	if subprotocol := serverWS.Subprotocol(); subprotocol != "" {
+		clientResHeader = http.Header{"Sec-Websocket-Protocol": {subprotocol}}
+	}
+	clientWS, err := upgrader.Upgrade(respWriter, clientReq, clientResHeader)
 	if err != nil {
 		log.Errorf("Failed to upgrade client connection: %v", err)
 		return err
