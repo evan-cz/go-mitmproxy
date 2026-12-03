@@ -13,6 +13,7 @@ import (
 	"github.com/lqqyt2423/go-mitmproxy/cert"
 	"github.com/lqqyt2423/go-mitmproxy/internal/helper"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 )
 
@@ -172,7 +173,11 @@ func (a *attacker) ServeHTTP(res http.ResponseWriter, req *http.Request) {
 		req.URL.Host = req.Host
 	}
 
-	if strings.EqualFold(req.Header.Get("Connection"), "Upgrade") && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+	// Connection and Upgrade are token lists (RFC 9110, sections 7.6.1 and
+	// 7.8), and RFC 6455 only requires each to include the right token.
+	// Firefox sent "Connection: keep-alive, Upgrade" until Mozilla bug 1998130.
+	if httpguts.HeaderValuesContainsToken(req.Header["Connection"], "upgrade") &&
+		httpguts.HeaderValuesContainsToken(req.Header["Upgrade"], "websocket") {
 		f := newFlow()
 		f.Request = newRequest(req)
 		f.ConnContext = req.Context().Value(connContextKey).(*ConnContext)
