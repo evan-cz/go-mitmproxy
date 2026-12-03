@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // 尝试将 Reader 读取至 buffer 中
@@ -85,11 +86,9 @@ func GetTunnelType(buf []byte) TunnelType {
 		return TunnelTypeOther
 	}
 
-	upgrade := req.Header.Get("Upgrade")
-	connection := req.Header.Get("Connection")
-
-	if strings.ToLower(upgrade) == "websocket" &&
-		strings.Contains(strings.ToLower(connection), "upgrade") {
+	// Both headers are token lists; see the matching check in proxy/attacker.go.
+	if httpguts.HeaderValuesContainsToken(req.Header["Connection"], "upgrade") &&
+		httpguts.HeaderValuesContainsToken(req.Header["Upgrade"], "websocket") {
 		return TunnelTypeWebSocket
 	}
 
