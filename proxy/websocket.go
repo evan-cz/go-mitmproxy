@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,21 +15,47 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// wsHandshakeHeaders are the handshake headers the Dialer writes itself.
-// Sec-WebSocket-Protocol is not among them: the client's offer is passed to
-// the server as it is, and the server's choice is passed back in handleWSS.
-var wsHandshakeHeaders = map[string]struct{}{
+// wsHopHeaders are RFC 2616's hop-by-hop fields, the same list
+// net/http/httputil.ReverseProxy removes, plus the WebSocket handshake values
+// scoped to one hop. RFC 9110 no longer lists Trailer, but a relayed refusal
+// carries no trailers, so announcing them would be wrong anyway.
+//
+// The proxy runs separate handshakes with the client and the origin, so the
+// handshake values describe one of them only. Sec-WebSocket-Version in
+// particular: the Dialer always offers 13, so a version list in a refusal
+// answers the proxy's offer, and a client that retried with it would still
+// reach the origin as 13.
+var wsHopHeaders = map[string]struct{}{
 	"Upgrade":                  {},
 	"Connection":               {},
+	"Keep-Alive":               {},
+	"Proxy-Connection":         {},
+	"Proxy-Authenticate":       {},
+	"Proxy-Authorization":      {},
+	"Te":                       {},
+	"Trailer":                  {},
+	"Transfer-Encoding":        {},
 	"Sec-Websocket-Key":        {},
 	"Sec-Websocket-Version":    {},
 	"Sec-Websocket-Extensions": {},
 }
 
-func cloneHeaderWithoutWSHandshake(h http.Header) http.Header {
+func cloneHeaderWithoutWSHopHeaders(h http.Header, exclude ...string) http.Header {
+	excluded := make(map[string]struct{})
+	for _, name := range exclude {
+		excluded[http.CanonicalHeaderKey(name)] = struct{}{}
+	}
+	for _, value := range h.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			excluded[http.CanonicalHeaderKey(strings.TrimSpace(token))] = struct{}{}
+		}
+	}
 	out := make(http.Header, len(h))
 	for k, vals := range h {
-		if _, skip := wsHandshakeHeaders[http.CanonicalHeaderKey(k)]; skip {
+		if _, skip := wsHopHeaders[http.CanonicalHeaderKey(k)]; skip {
+			continue
+		}
+		if _, skip := excluded[http.CanonicalHeaderKey(k)]; skip {
 			continue
 		}
 		if strings.EqualFold(k, "Host") {
@@ -289,6 +316,39 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 	return err
 }
 
+func writeWSSRefusal(res http.ResponseWriter, upstream *http.Response) {
+	body, err := io.ReadAll(upstream.Body)
+	// Gorilla retains at most 1 KiB and discards the read error. An unknown
+	// length cannot distinguish a complete body from a truncated diagnostic.
+	complete := err == nil && upstream.ContentLength == int64(len(body))
+	status := upstream.StatusCode
+	if status < http.StatusOK {
+		http.Error(res, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		return
+	}
+	excluded := []string{"Content-Length"}
+	if !complete {
+		excluded = append(excluded,
+			"Content-Type", "Content-Encoding", "Content-Language", "Content-Location",
+			"Content-Disposition", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified",
+			"Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "Signature", "Signature-Input")
+	}
+	for key, values := range cloneHeaderWithoutWSHopHeaders(upstream.Header, excluded...) {
+		res.Header()[key] = values
+	}
+	if !complete {
+		// A success status would vouch for a body the proxy cannot deliver.
+		if status < http.StatusMultipleChoices {
+			status = http.StatusBadGateway
+		}
+		res.Header().Set("Cache-Control", "no-store")
+		http.Error(res, "WebSocket upgrade refused by upstream (response body unavailable)", status)
+		return
+	}
+	res.WriteHeader(status)
+	_, _ = res.Write(body)
+}
+
 func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request) error {
 	// 修复 WebSocket URL，确保包含完整的 scheme 和 host
 	serverURL := "wss://" + req.Host + req.URL.RequestURI()
@@ -303,6 +363,7 @@ func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request)
 	plainConn, err := h.proxy.getUpstreamConn(req.Context(), req)
 	if err != nil {
 		log.Errorf("Failed to get upstream connection: %v", err)
+		http.Error(res, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 		return err
 	}
 
@@ -331,13 +392,19 @@ func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request)
 		},
 	}
 
-	upstreamHeader := cloneHeaderWithoutWSHandshake(req.Header)
+	upstreamHeader := cloneHeaderWithoutWSHopHeaders(req.Header)
 	serverWS, serverRes, err := dialer.Dial(serverURL, upstreamHeader)
 	if err != nil {
+		// connCtx.ServerConn now holds a connection the failed handshake has
+		// used up, so the client must not send further requests on this one.
+		res.Header().Set("Connection", "close")
 		if serverRes != nil {
 			log.Errorf("Failed to dial WSS server %s: %v (%s)", req.Host, err, serverRes.Status)
+			defer serverRes.Body.Close()
+			writeWSSRefusal(res, serverRes)
 		} else {
 			log.Errorf("Failed to dial WSS server %s: %v", req.Host, err)
+			http.Error(res, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 		}
 		return err
 	}
