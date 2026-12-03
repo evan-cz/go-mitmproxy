@@ -273,13 +273,26 @@ func TestWebSocketMutationIdentityBidirectional(t *testing.T) {
 		}
 	}()
 
+	// Sample the mixed traffic for at least minWindow, and keep reading until
+	// both directions have been seen. The server starts pushing at handshake,
+	// before the writer above sends anything, so a backlog of SERVER_PUSH
+	// frames sits ahead of the first echo. Under -race on a busy machine,
+	// draining that backlog can take longer than minWindow.
 	var gotClient, gotServer int
-	deadline := time.Now().Add(time.Millisecond * 400)
-	for time.Now().Before(deadline) {
+	start := time.Now()
+	const minWindow = time.Millisecond * 400
+	hardDeadline := start.Add(time.Second * 10)
+	for time.Now().Before(hardDeadline) {
+		if time.Since(start) >= minWindow && gotClient > 0 && gotServer > 0 {
+			break
+		}
 		conn.SetReadDeadline(time.Now().Add(time.Second))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
-			break
+			// Both peers are still sending, so any read error is a real
+			// failure. Report it instead of ending the sample silently.
+			t.Fatalf("read failed after %v (client=%d server=%d): %v",
+				time.Since(start), gotClient, gotServer, err)
 		}
 		switch string(msg) {
 		case "C:ping": // client frame, correctly rewritten and echoed back
