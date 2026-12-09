@@ -192,28 +192,19 @@ func (h *webSocketHandler) handle(serverConn, clientConn net.Conn, f *Flow) erro
 // can shorten it.
 var webSocketEndWait = 5 * time.Second
 
-// processFrame records a frame and runs the addon hooks for it: first every
-// WebSocketMessage observer, then every WebSocketMessageModifier. Modifiers
-// mutate the recorded frame in place (rewrite Content, call Drop), so the frame
-// stored in f.WebSocket reflects what was forwarded. It returns the payload to
-// forward and whether the frame was dropped.
+// processMessage records a message and runs the WebSocketMessage hooks for
+// it, in addon order. A hook can change the recorded message's Content or set
+// Dropped. It returns the content to forward and whether the message was
+// dropped, as the last hook left them.
 //
-// The caller must hold hookMu. Because the two directions never run this at
-// the same time, a modifier writing a frame's Content cannot race a hook in
-// the other direction reading it.
-func (h *webSocketHandler) processFrame(f *Flow, msgType int, msg []byte, fromClient bool) (content []byte, dropped bool) {
+// The caller must hold hookMu, so a hook changing a message never races a
+// hook for the other direction reading it.
+func (h *webSocketHandler) processMessage(f *Flow, msgType int, msg []byte, fromClient bool) (content []byte, dropped bool) {
 	wsMsg := f.WebSocket.addMessage(msgType, msg, fromClient)
-	// Phase 1: observers see the frame as received (modifiers have not run yet).
 	for _, addon := range h.proxy.Addons {
 		addon.WebSocketMessage(f)
 	}
-	// Phase 2: modifiers may rewrite Content or Drop, in addon order.
-	for _, addon := range h.proxy.Addons {
-		if m, ok := addon.(WebSocketMessageModifier); ok {
-			m.RewriteWebSocketMessage(f, wsMsg)
-		}
-	}
-	return wsMsg.Content, wsMsg.dropped
+	return wsMsg.Content, wsMsg.Dropped
 }
 
 // forwardMessages 双向转发 WebSocket 消息
@@ -252,7 +243,7 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 			}
 
 			hookMu.Lock()
-			content, dropped := h.processFrame(f, msgType, msg, true)
+			content, dropped := h.processMessage(f, msgType, msg, true)
 			hookMu.Unlock()
 			if dropped {
 				continue
@@ -286,7 +277,7 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 			}
 
 			hookMu.Lock()
-			content, dropped := h.processFrame(f, msgType, msg, false)
+			content, dropped := h.processMessage(f, msgType, msg, false)
 			hookMu.Unlock()
 			if dropped {
 				continue

@@ -156,24 +156,12 @@ type WebSocketMessage struct {
 	FromClient bool
 	Timestamp  time.Time
 
-	// dropped, when set via Drop, tells the relay not to forward this frame to
-	// the peer. Unexported so nothing outside the package can clear it -- Drop
-	// is a one-way latch. Payload mutation is separate: reassign Content.
-	dropped bool
-}
-
-// Drop marks the message so the relay swallows it instead of forwarding it to
-// the peer, matching Python mitmproxy's message.drop(). Only meaningful when
-// called from a WebSocketMessageModifier.
-func (m *WebSocketMessage) Drop() {
-	m.dropped = true
-}
-
-// IsDropped reports whether Drop was called on this message -- whether the
-// relay swallowed it rather than forwarding it. Recorded frames keep the flag,
-// so a consumer can tell forwarded frames from dropped ones.
-func (m *WebSocketMessage) IsDropped() bool {
-	return m.dropped
+	// Dropped, when a WebSocketMessage hook sets it, stops the relay from
+	// forwarding the message. The message stays recorded.
+	Dropped bool
+	// Injected marks a message that the proxy created rather than received
+	// from a peer. Messages received from a peer have it false.
+	Injected bool
 }
 
 func (m *WebSocketMessage) MarshalJSON() ([]byte, error) {
@@ -182,13 +170,15 @@ func (m *WebSocketMessage) MarshalJSON() ([]byte, error) {
 		Content    string `json:"content"`    // base64 encoded
 		FromClient bool   `json:"fromClient"`
 		Timestamp  string `json:"timestamp"`
-		Dropped    bool   `json:"dropped,omitempty"` // omitted when false, so default output is unchanged
+		Dropped    bool   `json:"dropped,omitempty"`
+		Injected   bool   `json:"injected,omitempty"`
 	}{
 		Type:       m.Type,
 		Content:    string(m.Content), // []byte 会被编码为 base64
 		FromClient: m.FromClient,
 		Timestamp:  m.Timestamp.Format(time.RFC3339Nano),
-		Dropped:    m.dropped,
+		Dropped:    m.Dropped,
+		Injected:   m.Injected,
 	}
 	return json.Marshal(typeAlias)
 }
@@ -203,9 +193,9 @@ func newWebSocketMessage(msgType int, content []byte, fromClient bool) *WebSocke
 }
 
 type WebSocketData struct {
-	// Messages records every WebSocket message seen on the flow. A message's
-	// Content is what was forwarded: a WebSocketMessageModifier may rewrite
-	// it in place, and IsDropped reports whether it was dropped.
+	// Messages records every WebSocket message of the flow. Once its hooks
+	// have run, a message's Content is what was forwarded, unless Dropped is
+	// set.
 	Messages []*WebSocketMessage
 
 	mu sync.Mutex
@@ -217,8 +207,8 @@ func newWebSocketData() *WebSocketData {
 	}
 }
 
-// addMessage appends a new message and returns it, so the relay can run
-// modifiers on it and forward the result.
+// addMessage records a new message and returns it, so that the relay can
+// forward the message as the hooks leave it.
 func (wsData *WebSocketData) addMessage(msgType int, content []byte, fromClient bool) *WebSocketMessage {
 	msg := newWebSocketMessage(msgType, content, fromClient)
 	wsData.mu.Lock()

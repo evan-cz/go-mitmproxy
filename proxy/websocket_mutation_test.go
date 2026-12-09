@@ -1,10 +1,14 @@
 package proxy
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,413 +16,85 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// rewriteModifierAddon implements WebSocketMessageModifier. It rewrites or drops
-// client->server frames according to its config, leaving server->client frames
-// untouched so an echo server round-trips the (mutated) payload back to us.
-type rewriteModifierAddon struct {
-	BaseAddon
-	rewrite      map[string]string // client payload -> replacement
-	dropContains string            // drop any client frame containing this
-}
+// mutationTestPort picks the proxy's port for each test from 29120-29139, in
+// turn, as the other tests in this package use fixed ports.
+var mutationTestPort atomic.Int32
 
-func (a *rewriteModifierAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
-	if !msg.FromClient {
-		return
-	}
-	if a.dropContains != "" && strings.Contains(string(msg.Content), a.dropContains) {
-		msg.Drop()
-		return
-	}
-	if to, ok := a.rewrite[string(msg.Content)]; ok {
-		msg.Content = []byte(to)
-	}
-}
-
-// dialWSViaProxy connects to wsURL through a proxy listening on proxyAddr.
-func dialWSViaProxy(t *testing.T, proxyAddr, wsHost string) *websocket.Conn {
+// dialMutationTest starts a WebSocket server that runs handler and a proxy
+// with the given addons, then connects a client to the server through the
+// proxy.
+func dialMutationTest(t *testing.T, handler func(*websocket.Conn), addons ...Addon) *websocket.Conn {
 	t.Helper()
-	proxyURL, _ := url.Parse("http://" + proxyAddr)
-	dialer := &websocket.Dialer{
-		Proxy:            http.ProxyURL(proxyURL),
-		HandshakeTimeout: time.Second * 5,
-	}
-	conn, resp, err := dialer.Dial("ws://"+wsHost+"/ws", nil)
+	log.SetLevel(log.ErrorLevel)
+
+	wsServer := testWebSocketServer(t, handler)
+	t.Cleanup(wsServer.Close)
+	wsURL, err := url.Parse(wsServer.URL)
 	if err != nil {
-		t.Fatalf("Failed to dial WS via proxy: %v, response: %v", err, resp)
+		t.Fatal(err)
 	}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", 29120+mutationTestPort.Add(1)%20)
+	proxy, err := NewProxy(&Options{Addr: addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addons {
+		proxy.AddAddon(a)
+	}
+	go proxy.Start()
+	t.Cleanup(func() { proxy.Close() })
+	time.Sleep(100 * time.Millisecond)
+
+	proxyURL := &url.URL{Scheme: "http", Host: addr}
+	dialer := &websocket.Dialer{Proxy: http.ProxyURL(proxyURL), HandshakeTimeout: 5 * time.Second}
+	conn, _, err := dialer.Dial("ws://"+wsURL.Host+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
 	return conn
 }
 
-// TestWebSocketRewriteLonger proves an addon can rewrite a client frame to a
-// payload of a DIFFERENT (longer) length and have it forwarded — the case the
-// library cannot do today, because it forwards the originally captured bytes.
-func TestWebSocketRewriteLonger(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
+// readMessage reads the next message, failing the test if none arrives in
+// time.
+func readMessage(t *testing.T, conn *websocket.Conn) (int, []byte) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	msgType, msg, err := conn.ReadMessage()
 	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
+		t.Fatalf("no message received: %v", err)
 	}
+	return msgType, msg
+}
 
-	proxy, err := NewProxy(&Options{Addr: ":29098"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	proxy.AddAddon(&rewriteModifierAddon{rewrite: map[string]string{"hello": "a much longer world"}})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
+func readText(t *testing.T, conn *websocket.Conn) string {
+	t.Helper()
+	_, msg := readMessage(t, conn)
+	return string(msg)
+}
 
-	conn := dialWSViaProxy(t, "127.0.0.1:29098", wsURL.Host)
-	defer conn.Close()
-
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
-		t.Fatalf("Failed to send message: %v", err)
-	}
-
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read echoed message: %v", err)
-	}
-
-	if string(received) != "a much longer world" {
-		t.Fatalf("Expected rewritten %q, got %q", "a much longer world", string(received))
+// expectNothing fails the test if another message arrives soon.
+func expectNothing(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, msg, err := conn.ReadMessage(); err == nil {
+		t.Fatalf("unexpected message %q", msg)
 	}
 }
 
-// TestWebSocketRewriteVariants covers equal-length (worked before via slice
-// aliasing; must still work) and shorter (guards length assumptions) rewrites.
-func TestWebSocketRewriteVariants(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	cases := []struct {
-		name       string
-		from, to   string
-		listenAddr string
-	}{
-		{"equal length", "foo", "bar", ":29099"},
-		{"shorter", "hello", "hi", ":29100"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-			defer wsServer.Close()
-			wsURL, err := url.Parse(wsServer.URL)
-			if err != nil {
-				t.Fatalf("Failed to parse WS server URL: %v", err)
-			}
-
-			proxy, err := NewProxy(&Options{Addr: tc.listenAddr})
-			if err != nil {
-				t.Fatalf("Failed to create proxy: %v", err)
-			}
-			proxy.AddAddon(&rewriteModifierAddon{rewrite: map[string]string{tc.from: tc.to}})
-			go proxy.Start()
-			defer proxy.Close()
-			time.Sleep(time.Millisecond * 100)
-
-			conn := dialWSViaProxy(t, "127.0.0.1"+tc.listenAddr, wsURL.Host)
-			defer conn.Close()
-
-			if err := conn.WriteMessage(websocket.TextMessage, []byte(tc.from)); err != nil {
-				t.Fatalf("Failed to send message: %v", err)
-			}
-			conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-			_, received, err := conn.ReadMessage()
-			if err != nil {
-				t.Fatalf("Failed to read echoed message: %v", err)
-			}
-			if string(received) != tc.to {
-				t.Fatalf("Expected rewritten %q, got %q", tc.to, string(received))
-			}
-		})
-	}
-}
-
-// TestWebSocketDrop proves an addon calling Drop swallows the frame (it never
-// reaches the peer) while the connection stays healthy for later frames.
-func TestWebSocketDrop(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29101"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	proxy.AddAddon(&rewriteModifierAddon{dropContains: "SECRET"})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29101", wsURL.Host)
-	defer conn.Close()
-
-	// This frame must be dropped: the echo server never sees it, never echoes it.
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("SECRET payload")); err != nil {
-		t.Fatalf("Failed to send dropped message: %v", err)
-	}
-	// This frame must round-trip, proving the connection is still healthy.
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("normal")); err != nil {
-		t.Fatalf("Failed to send normal message: %v", err)
-	}
-
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read echoed message: %v", err)
-	}
-	// If the dropped frame had leaked through, the first echo would be "SECRET payload".
-	if string(received) != "normal" {
-		t.Fatalf("Expected first echo %q (dropped frame must not leak), got %q", "normal", string(received))
-	}
-
-	// Drain: no second echo should ever arrive (the SECRET frame was dropped,
-	// so the echo server never saw it and never echoed it back).
-	conn.SetReadDeadline(time.Now().Add(time.Millisecond * 300))
-	if _, extra, err := conn.ReadMessage(); err == nil {
-		t.Fatalf("Dropped frame leaked: got unexpected second echo %q", string(extra))
-	}
-}
-
-// testEchoAndPushWSHandler echoes client frames AND independently pushes its own
-// distinct frames on a tight loop, forcing both relay goroutines to append
-// concurrently. Used to prove message identity holds under bidirectional load.
-func testEchoAndPushWSHandler() func(*websocket.Conn) {
-	return func(conn *websocket.Conn) {
-		defer conn.Close()
-		var writeMu sync.Mutex // gorilla forbids concurrent writes to one conn
-		write := func(mt int, data []byte) error {
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			return conn.WriteMessage(mt, data)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				mt, msg, err := conn.ReadMessage()
-				if err != nil {
-					return
-				}
-				if err := write(mt, msg); err != nil {
-					return
-				}
-			}
-		}()
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			if err := write(websocket.TextMessage, []byte("SERVER_PUSH")); err != nil {
-				return
-			}
+func send(t *testing.T, conn *websocket.Conn, msgs ...string) {
+	t.Helper()
+	for _, m := range msgs {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(m)); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
 
-// TestWebSocketMutationIdentityBidirectional proves the modifier acts on the
-// exact frame being forwarded (retained pointer), not Messages[len-1], under
-// simultaneous bidirectional traffic. The modifier rewrites ONLY client frames
-// (prefixing "C:"); server-pushed frames must arrive verbatim. If identity came
-// from len-1, a server push could be misidentified as a client frame (arriving
-// as "C:SERVER_PUSH") or a client echo could miss its rewrite. Run with -race.
-func TestWebSocketMutationIdentityBidirectional(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoAndPushWSHandler())
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29102"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	proxy.AddAddon(&prefixClientModifierAddon{})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29102", wsURL.Host)
-	defer conn.Close()
-
-	stop := make(chan struct{})
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			if err := conn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
-				return
-			}
-		}
-	}()
-
-	// Sample the mixed traffic for at least minWindow, and keep reading until
-	// both directions have been seen. The server starts pushing at handshake,
-	// before the writer above sends anything, so a backlog of SERVER_PUSH
-	// frames sits ahead of the first echo. Under -race on a busy machine,
-	// draining that backlog can take longer than minWindow.
-	var gotClient, gotServer int
-	start := time.Now()
-	const minWindow = time.Millisecond * 400
-	hardDeadline := start.Add(time.Second * 10)
-	for time.Now().Before(hardDeadline) {
-		if time.Since(start) >= minWindow && gotClient > 0 && gotServer > 0 {
-			break
-		}
-		conn.SetReadDeadline(time.Now().Add(time.Second))
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			// Both peers are still sending, so any read error is a real
-			// failure. Report it instead of ending the sample silently.
-			t.Fatalf("read failed after %v (client=%d server=%d): %v",
-				time.Since(start), gotClient, gotServer, err)
-		}
-		switch string(msg) {
-		case "C:ping": // client frame, correctly rewritten and echoed back
-			gotClient++
-		case "SERVER_PUSH": // server frame, correctly left untouched
-			gotServer++
-		default:
-			t.Fatalf("message identity violated: unexpected frame %q", string(msg))
-		}
-	}
-
-	close(stop)
-	<-writerDone
-
-	// Guard against a vacuous pass: both directions must have been observed, so
-	// the "no unexpected frame" assertion above actually exercised both paths.
-	if gotClient == 0 {
-		t.Fatalf("never observed a rewritten client frame (C:ping); test proved nothing")
-	}
-	if gotServer == 0 {
-		t.Fatalf("never observed an untouched server frame (SERVER_PUSH); test proved nothing")
-	}
-}
-
-// prefixClientModifierAddon rewrites only client->server frames by prefixing
-// "C:", relying on the FromClient of the exact frame being forwarded.
-type prefixClientModifierAddon struct {
-	BaseAddon
-}
-
-func (a *prefixClientModifierAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
-	if msg.FromClient {
-		msg.Content = append([]byte("C:"), msg.Content...)
-	}
-}
-
-// contentReadingObserver mirrors the bundled observers (LogAddon, web UI): it
-// reads the latest message's Content via the locked accessor.
-type contentReadingObserver struct {
-	BaseAddon
-}
-
-func (o *contentReadingObserver) WebSocketMessage(f *Flow) {
-	last := f.WebSocket.Messages[len(f.WebSocket.Messages)-1]
-	if last == nil {
-		return
-	}
-	_ = len(last.Content) // read the payload, as LogAddon/web UI do
-}
-
-// mutatingModifier rewrites every frame's Content.
-type mutatingModifier struct {
-	BaseAddon
-}
-
-func (m *mutatingModifier) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
-	msg.Content = append([]byte("M:"), msg.Content...)
-}
-
-// TestWebSocketModifierObserverRace guards against a hook in one direction
-// reading a frame's Content while a modifier in the other direction rewrites
-// it. The relay prevents that by running the two directions' hooks one at a
-// time. Run with -race.
-func TestWebSocketModifierObserverRace(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoAndPushWSHandler())
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29103"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	proxy.AddAddon(&contentReadingObserver{})
-	proxy.AddAddon(&mutatingModifier{})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29103", wsURL.Host)
-	defer conn.Close()
-
-	var writerWg, readerWg sync.WaitGroup
-	stop := make(chan struct{})
-
-	writerWg.Add(1)
-	go func() {
-		defer writerWg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			if err := conn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
-				return
-			}
-		}
-	}()
-
-	readerWg.Add(1)
-	go func() {
-		defer readerWg.Done()
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				return
-			}
-		}
-	}()
-
-	time.Sleep(time.Millisecond * 300)
-	close(stop)
-	writerWg.Wait()
-	conn.Close()
-	readerWg.Wait()
-}
-
-// testServerPushSeqWSHandler pushes a fixed sequence of frames to the client on
-// connect (server-originated, no client prompt), then drains client frames.
-// Used to exercise the server->client modifier/drop path.
-func testServerPushSeqWSHandler(payloads ...string) func(*websocket.Conn) {
+// pushThenRead sends the given messages to the client, then reads from it
+// until the connection closes.
+func pushThenRead(payloads ...string) func(*websocket.Conn) {
 	return func(conn *websocket.Conn) {
 		defer conn.Close()
 		for _, p := range payloads {
@@ -434,20 +110,26 @@ func testServerPushSeqWSHandler(payloads ...string) func(*websocket.Conn) {
 	}
 }
 
-// serverRewriteModifierAddon rewrites or drops only server->client frames,
-// exercising the S->C relay branch (mirror of rewriteModifierAddon).
-type serverRewriteModifierAddon struct {
-	BaseAddon
-	rewrite      map[string]string
-	dropContains string
+func lastMessage(f *Flow) *WebSocketMessage {
+	return f.WebSocket.Messages[len(f.WebSocket.Messages)-1]
 }
 
-func (a *serverRewriteModifierAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
-	if msg.FromClient {
+// rewriteAddon rewrites or drops messages in one direction from its
+// WebSocketMessage hook.
+type rewriteAddon struct {
+	BaseAddon
+	fromClient   bool
+	rewrite      map[string]string // content -> replacement
+	dropContains string            // drop messages that contain this
+}
+
+func (a *rewriteAddon) WebSocketMessage(f *Flow) {
+	msg := lastMessage(f)
+	if msg.FromClient != a.fromClient {
 		return
 	}
 	if a.dropContains != "" && strings.Contains(string(msg.Content), a.dropContains) {
-		msg.Drop()
+		msg.Dropped = true
 		return
 	}
 	if to, ok := a.rewrite[string(msg.Content)]; ok {
@@ -455,372 +137,384 @@ func (a *serverRewriteModifierAddon) RewriteWebSocketMessage(f *Flow, msg *WebSo
 	}
 }
 
-// TestWebSocketServerRewrite proves the server->client relay branch honors a
-// modifier's payload rewrite (the C->S rewrite tests never exercise this
-// direction, since their modifiers act only on client frames).
-func TestWebSocketServerRewrite(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testServerPushSeqWSHandler("SERVER_SECRET"))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29104"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	proxy.AddAddon(&serverRewriteModifierAddon{rewrite: map[string]string{"SERVER_SECRET": "REDACTED"}})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29104", wsURL.Host)
-	defer conn.Close()
-
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read server-pushed message: %v", err)
-	}
-	if string(received) != "REDACTED" {
-		t.Fatalf("Expected server frame rewritten to %q, got %q", "REDACTED", string(received))
+// TestWebSocketHookRewritesClientMessage checks that the server receives a
+// client message as a hook rewrote it: longer, shorter, the same length or
+// empty. The echo server sends back what it received. (T-1)
+func TestWebSocketHookRewritesClientMessage(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"longer", "hello", "a much longer world"},
+		{"same length", "foo", "bar"},
+		{"shorter", "hello", "hi"},
+		{"empty", "hello", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := dialMutationTest(t, testEchoWebSocketHandler(t),
+				&rewriteAddon{fromClient: true, rewrite: map[string]string{tc.from: tc.to}})
+			send(t, conn, tc.from)
+			if got := readText(t, conn); got != tc.to {
+				t.Fatalf("server received %q, want %q", got, tc.to)
+			}
+		})
 	}
 }
 
-// TestWebSocketServerDrop proves the server->client relay branch honors Drop:
-// the dropped server frame never reaches the client, and the next server frame
-// still arrives (connection stays healthy).
-func TestWebSocketServerDrop(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testServerPushSeqWSHandler("DROP_ME", "keep"))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29105"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	proxy.AddAddon(&serverRewriteModifierAddon{dropContains: "DROP_ME"})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29105", wsURL.Host)
-	defer conn.Close()
-
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read message: %v", err)
-	}
-	if string(received) != "keep" {
-		t.Fatalf("Expected first delivered frame %q (dropped frame must not leak), got %q", "keep", string(received))
-	}
-
-	// No further frame should arrive: the only other server frame was dropped.
-	conn.SetReadDeadline(time.Now().Add(time.Millisecond * 300))
-	if _, extra, err := conn.ReadMessage(); err == nil {
-		t.Fatalf("Dropped frame leaked to client: got unexpected frame %q", string(extra))
-	}
-}
-
-// observeThenModifyAddon both observes (recording what WebSocketMessage sees)
-// and modifies (rewriting client frames), to verify observers see the ORIGINAL
-// payload, never a modifier's rewrite.
-type observeThenModifyAddon struct {
+// binaryRewriter replaces the content of binary client messages.
+type binaryRewriter struct {
 	BaseAddon
-	mu       sync.Mutex
-	observed []string
+	to []byte
 }
 
-func (a *observeThenModifyAddon) WebSocketMessage(f *Flow) {
-	last := f.WebSocket.Messages[len(f.WebSocket.Messages)-1]
-	if last == nil || !last.FromClient {
-		return
-	}
-	a.mu.Lock()
-	a.observed = append(a.observed, string(last.Content))
-	a.mu.Unlock()
-}
-
-func (a *observeThenModifyAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
-	if msg.FromClient {
-		msg.Content = []byte("REWRITTEN")
+func (a *binaryRewriter) WebSocketMessage(f *Flow) {
+	if msg := lastMessage(f); msg.FromClient && msg.Type == websocket.BinaryMessage {
+		msg.Content = a.to
 	}
 }
 
-// TestWebSocketObserverSeesOriginal proves an addon that both observes and
-// modifies records the original payload, while the peer receives the rewritten
-// one. The recorded frame is never mutated (modifiers work on a copy).
-func TestWebSocketObserverSeesOriginal(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29106"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	addon := &observeThenModifyAddon{}
-	proxy.AddAddon(addon)
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29106", wsURL.Host)
-	defer conn.Close()
-
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("orig")); err != nil {
-		t.Fatalf("Failed to send message: %v", err)
-	}
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read echoed message: %v", err)
-	}
-	if string(received) != "REWRITTEN" {
-		t.Fatalf("Peer should receive rewritten payload; got %q", string(received))
-	}
-
-	addon.mu.Lock()
-	observed := append([]string(nil), addon.observed...)
-	addon.mu.Unlock()
-	// The client's "orig" frame must have been observed as "orig", not "REWRITTEN".
-	foundOrig := false
-	for _, o := range observed {
-		if o == "REWRITTEN" {
-			t.Fatalf("observer saw a rewritten payload %q; observers must see the original", o)
-		}
-		if o == "orig" {
-			foundOrig = true
-		}
-	}
-	if !foundOrig {
-		t.Fatalf("observer never saw the original client payload; observed=%v", observed)
+// TestWebSocketHookRewritesBinaryMessage checks that a rewritten binary
+// message keeps its type and arrives byte for byte, including when the hook
+// sets Content to nil, which forwards an empty message. (T-1)
+func TestWebSocketHookRewritesBinaryMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		to   []byte
+	}{
+		{"bytes", []byte{0x00, 0xff, 0x10, 0x80, 0x00}},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := dialMutationTest(t, testEchoWebSocketHandler(t), &binaryRewriter{to: tc.to})
+			if err := conn.WriteMessage(websocket.BinaryMessage, []byte{1, 2, 3}); err != nil {
+				t.Fatal(err)
+			}
+			msgType, got := readMessage(t, conn)
+			if msgType != websocket.BinaryMessage || !bytes.Equal(got, tc.to) {
+				t.Fatalf("server received type %d %v, want binary %v", msgType, got, tc.to)
+			}
+		})
 	}
 }
 
-// prependModifierAddon prepends a prefix to client frames' Content.
-type prependModifierAddon struct {
+// TestWebSocketHookDropsClientMessage checks that a dropped client message
+// never reaches the server, and that later messages still do. (T-2)
+func TestWebSocketHookDropsClientMessage(t *testing.T) {
+	conn := dialMutationTest(t, testEchoWebSocketHandler(t),
+		&rewriteAddon{fromClient: true, dropContains: "SECRET"})
+	send(t, conn, "SECRET payload", "normal")
+	if got := readText(t, conn); got != "normal" {
+		t.Fatalf("server received %q first, want %q", got, "normal")
+	}
+	expectNothing(t, conn)
+}
+
+// TestWebSocketHookRewritesAndDropsServerMessages checks the same for
+// messages from the server: one is dropped and the next is rewritten. (T-2)
+func TestWebSocketHookRewritesAndDropsServerMessages(t *testing.T) {
+	conn := dialMutationTest(t, pushThenRead("DROP_ME", "SERVER_SECRET"),
+		&rewriteAddon{dropContains: "DROP_ME", rewrite: map[string]string{"SERVER_SECRET": "REDACTED"}})
+	if got := readText(t, conn); got != "REDACTED" {
+		t.Fatalf("client received %q, want %q", got, "REDACTED")
+	}
+	expectNothing(t, conn)
+}
+
+// prefixAddon prefixes the content of client messages.
+type prefixAddon struct {
 	BaseAddon
 	prefix string
 }
 
-func (a *prependModifierAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
-	if msg.FromClient {
+func (a *prefixAddon) WebSocketMessage(f *Flow) {
+	if msg := lastMessage(f); msg.FromClient {
 		msg.Content = append([]byte(a.prefix), msg.Content...)
 	}
 }
 
-// TestWebSocketModifierChaining proves multiple modifiers run in addon order on
-// the same working copy: a later modifier sees an earlier one's rewrite.
-func TestWebSocketModifierChaining(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29107"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	// First rewrites "start" -> "A"; second must then see "A" and produce "B:A".
-	proxy.AddAddon(&rewriteModifierAddon{rewrite: map[string]string{"start": "A"}})
-	proxy.AddAddon(&prependModifierAddon{prefix: "B:"})
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29107", wsURL.Host)
-	defer conn.Close()
-
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("start")); err != nil {
-		t.Fatalf("Failed to send message: %v", err)
-	}
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read echoed message: %v", err)
-	}
-	if string(received) != "B:A" {
-		t.Fatalf("Expected chained rewrite %q, got %q", "B:A", string(received))
+// TestWebSocketHooksSeeEarlierChanges checks that each hook sees the changes
+// made by the hooks of addons added before it. (T-3)
+func TestWebSocketHooksSeeEarlierChanges(t *testing.T) {
+	conn := dialMutationTest(t, testEchoWebSocketHandler(t),
+		&rewriteAddon{fromClient: true, rewrite: map[string]string{"start": "A"}},
+		&prefixAddon{prefix: "B:"})
+	send(t, conn, "start")
+	if got := readText(t, conn); got != "B:A" {
+		t.Fatalf("server received %q, want %q", got, "B:A")
 	}
 }
 
-// recordMutationAddon rewrites client frames, then verifies (still inside the
-// serialized hook) that the mutation landed on the RECORDED frame itself: the
-// last recorded message is the one it mutated, and its Content is the new
-// value. This is what makes the record faithful to what was forwarded.
-type recordMutationAddon struct {
+// undropAddon counts the client messages it sees and clears Dropped on them.
+type undropAddon struct {
 	BaseAddon
-	mu         sync.Mutex
-	seen       bool
-	recordedOK bool
+	mu   sync.Mutex
+	seen []observedMessage
 }
 
-func (a *recordMutationAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
+func (a *undropAddon) WebSocketMessage(f *Flow) {
+	msg := lastMessage(f)
 	if !msg.FromClient {
 		return
 	}
-	msg.Content = []byte("REWRITTEN")
-	last := f.WebSocket.Messages[len(f.WebSocket.Messages)-1]
 	a.mu.Lock()
-	a.seen = true
-	a.recordedOK = last == msg && string(last.Content) == "REWRITTEN"
+	a.seen = append(a.seen, observedMessage{string(msg.Content), msg.Dropped})
 	a.mu.Unlock()
+	msg.Dropped = false
 }
 
-// TestWebSocketRecordReflectsMutation proves a modifier mutates the recorded
-// frame in place, so f.WebSocket reflects what was forwarded (the observability
-// goal of the serialized relay), and the peer receives the rewrite.
-func TestWebSocketRecordReflectsMutation(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
+// TestWebSocketLastHookDecidesDrop checks that every hook still runs after an
+// earlier one drops a message, and that the last value of Dropped decides
+// whether the message is forwarded. (T-3)
+func TestWebSocketLastHookDecidesDrop(t *testing.T) {
+	undrop := &undropAddon{}
+	conn := dialMutationTest(t, testEchoWebSocketHandler(t),
+		&rewriteAddon{fromClient: true, dropContains: "drop me"}, undrop)
+	send(t, conn, "drop me")
+	if got := readText(t, conn); got != "drop me" {
+		t.Fatalf("server received %q, want %q", got, "drop me")
 	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29108"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	addon := &recordMutationAddon{}
-	proxy.AddAddon(addon)
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29108", wsURL.Host)
-	defer conn.Close()
-
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("orig")); err != nil {
-		t.Fatalf("Failed to send message: %v", err)
-	}
-	conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	_, received, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("Failed to read echoed message: %v", err)
-	}
-	if string(received) != "REWRITTEN" {
-		t.Fatalf("peer should receive rewrite; got %q", string(received))
-	}
-
-	addon.mu.Lock()
-	seen, ok := addon.seen, addon.recordedOK
-	addon.mu.Unlock()
-	if !seen {
-		t.Fatal("modifier never ran on a client frame")
-	}
-	if !ok {
-		t.Fatal("recorded frame does not reflect the mutation (record is not faithful)")
+	undrop.mu.Lock()
+	defer undrop.mu.Unlock()
+	if want := []observedMessage{{"drop me", true}}; len(undrop.seen) != 1 || undrop.seen[0] != want[0] {
+		t.Fatalf("later hook saw %v, want %v", undrop.seen, want)
 	}
 }
 
-// recordDropAddon drops client frames, then verifies the recorded frame reports
-// IsDropped so consumers can distinguish forwarded frames from dropped ones.
-type recordDropAddon struct {
+// observedMessage is what a WebSocketMessage hook saw.
+type observedMessage struct {
+	content string
+	dropped bool
+}
+
+// observerAddon records what its WebSocketMessage hook sees for each client
+// message, and passes the flow on when it ends.
+type observerAddon struct {
 	BaseAddon
-	mu              sync.Mutex
-	seen            bool
-	recordedDropped bool
+	mu       sync.Mutex
+	observed []observedMessage
+	ended    chan *Flow
 }
 
-func (a *recordDropAddon) RewriteWebSocketMessage(f *Flow, msg *WebSocketMessage) {
+func (a *observerAddon) WebSocketMessage(f *Flow) {
+	msg := lastMessage(f)
 	if !msg.FromClient {
 		return
 	}
-	msg.Drop()
-	last := f.WebSocket.Messages[len(f.WebSocket.Messages)-1]
 	a.mu.Lock()
-	a.seen = true
-	a.recordedDropped = last.IsDropped()
+	a.observed = append(a.observed, observedMessage{string(msg.Content), msg.Dropped})
 	a.mu.Unlock()
 }
 
-// TestWebSocketRecordReflectsDrop proves a dropped frame is recorded as dropped
-// (IsDropped) and is not forwarded to the peer.
-func TestWebSocketRecordReflectsDrop(t *testing.T) {
-	log.SetLevel(log.ErrorLevel)
-
-	wsServer := testWebSocketServer(t, testEchoWebSocketHandler(t))
-	defer wsServer.Close()
-	wsURL, err := url.Parse(wsServer.URL)
-	if err != nil {
-		t.Fatalf("Failed to parse WS server URL: %v", err)
-	}
-
-	proxy, err := NewProxy(&Options{Addr: ":29109"})
-	if err != nil {
-		t.Fatalf("Failed to create proxy: %v", err)
-	}
-	addon := &recordDropAddon{}
-	proxy.AddAddon(addon)
-	go proxy.Start()
-	defer proxy.Close()
-	time.Sleep(time.Millisecond * 100)
-
-	conn := dialWSViaProxy(t, "127.0.0.1:29109", wsURL.Host)
-	defer conn.Close()
-
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("drop me")); err != nil {
-		t.Fatalf("Failed to send message: %v", err)
-	}
-
-	// The frame was dropped, so the echo server never sees it: no reply arrives.
-	conn.SetReadDeadline(time.Now().Add(time.Millisecond * 300))
-	if _, extra, err := conn.ReadMessage(); err == nil {
-		t.Fatalf("dropped frame was forwarded: got echo %q", string(extra))
-	}
-
-	addon.mu.Lock()
-	seen, dropped := addon.seen, addon.recordedDropped
-	addon.mu.Unlock()
-	if !seen {
-		t.Fatal("modifier never ran on a client frame")
-	}
-	if !dropped {
-		t.Fatal("recorded frame does not report IsDropped after Drop")
+func (a *observerAddon) WebSocketEnd(f *Flow) {
+	if a.ended != nil {
+		a.ended <- f
 	}
 }
 
-// TestWebSocketMessageMarshalJSONDropped verifies drop status is exposed in the
-// JSON alias, and omitted when false so default output is unchanged.
-func TestWebSocketMessageMarshalJSONDropped(t *testing.T) {
-	m := newWebSocketMessage(1, []byte("hi"), true)
+func (a *observerAddon) get() []observedMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]observedMessage(nil), a.observed...)
+}
 
-	b, err := m.MarshalJSON()
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+func equalObserved(a, b []observedMessage) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	if strings.Contains(string(b), "dropped") {
-		t.Fatalf("dropped must be omitted when false; got %s", b)
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestWebSocketObserversSeeAddonOrder checks that an observer added before a
+// changing addon sees the message as received, one added after it sees the
+// change, and the recorded flow holds the final message. (T-3)
+func TestWebSocketObserversSeeAddonOrder(t *testing.T) {
+	before := &observerAddon{}
+	after := &observerAddon{ended: make(chan *Flow, 1)}
+	conn := dialMutationTest(t, testEchoWebSocketHandler(t),
+		before,
+		&rewriteAddon{fromClient: true, rewrite: map[string]string{"orig": "REWRITTEN"}, dropContains: "drop me"},
+		after)
+	send(t, conn, "drop me", "orig")
+	if got := readText(t, conn); got != "REWRITTEN" {
+		t.Fatalf("server received %q, want %q", got, "REWRITTEN")
+	}
+	conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+
+	var f *Flow
+	select {
+	case f = <-after.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WebSocketEnd did not run")
 	}
 
-	m.Drop()
-	b, err = m.MarshalJSON()
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	received := []observedMessage{{"drop me", false}, {"orig", false}}
+	final := []observedMessage{{"drop me", true}, {"REWRITTEN", false}}
+	if got := before.get(); !equalObserved(got, received) {
+		t.Fatalf("observer before the change saw %v, want %v", got, received)
 	}
-	if !strings.Contains(string(b), `"dropped":true`) {
-		t.Fatalf("expected dropped:true in JSON; got %s", b)
+	if got := after.get(); !equalObserved(got, final) {
+		t.Fatalf("observer after the change saw %v, want %v", got, final)
+	}
+	var recorded []observedMessage
+	for _, m := range f.WebSocket.Messages {
+		if m.FromClient {
+			recorded = append(recorded, observedMessage{string(m.Content), m.Dropped})
+		}
+	}
+	if !equalObserved(recorded, final) {
+		t.Fatalf("flow recorded %v, want %v", recorded, final)
+	}
+}
+
+// flagRecorder records the flags of each client message as its hook first
+// sees it, then marks the message injected.
+type flagRecorder struct {
+	BaseAddon
+	mu    sync.Mutex
+	flags [][2]bool
+}
+
+func (a *flagRecorder) WebSocketMessage(f *Flow) {
+	msg := lastMessage(f)
+	if !msg.FromClient {
+		return
+	}
+	a.mu.Lock()
+	a.flags = append(a.flags, [2]bool{msg.Dropped, msg.Injected})
+	a.mu.Unlock()
+	msg.Injected = true
+}
+
+// TestWebSocketInjectedIsOnlyALabel checks that received messages start with
+// both flags false, and that setting Injected neither changes nor repeats
+// the forwarded message. (T-4)
+func TestWebSocketInjectedIsOnlyALabel(t *testing.T) {
+	rec := &flagRecorder{}
+	conn := dialMutationTest(t, testEchoWebSocketHandler(t), rec)
+	send(t, conn, "one", "two")
+	for _, want := range []string{"one", "two"} {
+		if got := readText(t, conn); got != want {
+			t.Fatalf("server received %q, want %q", got, want)
+		}
+	}
+	expectNothing(t, conn)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.flags) != 2 || rec.flags[0] != [2]bool{} || rec.flags[1] != [2]bool{} {
+		t.Fatalf("hooks saw flags %v, want both false on both messages", rec.flags)
+	}
+}
+
+// TestWebSocketMessageMarshalJSONFlags checks that the JSON form includes
+// "dropped" and "injected" only when true, independently, and leaves the
+// other fields unchanged. (T-4)
+func TestWebSocketMessageMarshalJSONFlags(t *testing.T) {
+	for _, tc := range []struct {
+		dropped, injected bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		m := newWebSocketMessage(websocket.TextMessage, []byte("hi"), true)
+		m.Dropped, m.Injected = tc.dropped, tc.injected
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]interface{}
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		for key, want := range map[string]bool{"dropped": tc.dropped, "injected": tc.injected} {
+			v, present := got[key]
+			if present != want || (present && v != true) {
+				t.Fatalf("%+v: got %s, want %q present=%v", tc, b, key, want)
+			}
+		}
+		if got["type"] != float64(websocket.TextMessage) || got["content"] != "hi" || got["fromClient"] != true || got["timestamp"] == nil {
+			t.Fatalf("%+v: other fields changed: %s", tc, b)
+		}
+	}
+}
+
+// echoAndPush echoes client messages and, at the same time, sends its own
+// "SERVER_PUSH" messages, so both directions of the relay are busy at once.
+func echoAndPush(conn *websocket.Conn) {
+	defer conn.Close()
+	var writeMu sync.Mutex
+	write := func(mt int, data []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteMessage(mt, data)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			mt, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := write(mt, msg); err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if err := write(websocket.TextMessage, []byte("SERVER_PUSH")); err != nil {
+			return
+		}
+	}
+}
+
+// contentReader reads the content of every message in its WebSocketMessage
+// hook, as LogAddon and the web UI do.
+type contentReader struct {
+	BaseAddon
+}
+
+func (*contentReader) WebSocketMessage(f *Flow) {
+	_ = len(lastMessage(f).Content)
+}
+
+// TestWebSocketHookUnderLoadInBothDirections has both directions busy at
+// once: the client sends 200 messages while the server sends its own
+// nonstop. The hook must change exactly the client messages, so the client
+// receives only "C:ping" and unchanged "SERVER_PUSH" messages. Run with
+// -race, it also checks that a hook changing Content does not race a hook
+// for the other direction reading it. (T-5)
+func TestWebSocketHookUnderLoadInBothDirections(t *testing.T) {
+	conn := dialMutationTest(t, echoAndPush, &contentReader{}, &prefixAddon{prefix: "C:"})
+
+	const n = 200
+	go func() {
+		for i := 0; i < n; i++ {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
+				return
+			}
+		}
+	}()
+
+	var gotClient, gotServer int
+	deadline := time.Now().Add(10 * time.Second)
+	for gotClient < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out with %d of %d client messages back", gotClient, n)
+		}
+		switch msg := readText(t, conn); msg {
+		case "C:ping":
+			gotClient++
+		case "SERVER_PUSH":
+			gotServer++
+		default:
+			t.Fatalf("unexpected message %q", msg)
+		}
+	}
+	if gotServer == 0 {
+		t.Fatal("no server messages arrived while the client messages were relayed")
 	}
 }

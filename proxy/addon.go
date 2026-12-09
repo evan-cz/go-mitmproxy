@@ -46,9 +46,13 @@ type Addon interface {
 	AccessProxyServer(req *http.Request, res http.ResponseWriter)
 
 	WebSocketStart(*Flow)
-	// Each WebSocket message, after it is recorded; it is the last entry in
-	// f.WebSocket.Messages. Hooks for the two directions of a connection run
-	// one at a time, so a slow hook delays messages in both directions.
+	// Each WebSocket message, after it is recorded and before it is
+	// forwarded; it is the last entry in f.WebSocket.Messages. A hook can
+	// assign a new Content, of any length, or set Dropped to stop the message
+	// being forwarded. Hooks run in addon order, and each sees the changes
+	// made by the hooks before it; the relay forwards the message as the last
+	// hook leaves it. Hooks for the two directions of a connection run one at
+	// a time, so a slow hook delays messages in both directions.
 	WebSocketMessage(*Flow)
 	// When the WebSocket connection has ended. Both directions have stopped,
 	// so f.WebSocket.Messages holds every message the connection recorded.
@@ -67,22 +71,6 @@ type Addon interface {
 
 	// HTTP CONNECT request failed with error
 	HTTPConnectError(*Flow, error)
-}
-
-// WebSocketMessageModifier is an optional, additive interface an Addon may also
-// implement to rewrite or drop a WebSocket frame before it is forwarded to the
-// peer. It runs after all WebSocketMessage observers, in addon order. Reassign
-// Content to rewrite the payload (any length) or call Drop to swallow the frame;
-// the frame type (opcode) is not mutable.
-//
-// The *WebSocketMessage passed is the frame recorded in f.WebSocket, mutated in
-// place -- the mutation is both forwarded and kept in the recorded frame.
-// Chained modifiers each see the previous one's changes.
-//
-// The relay serializes the two directions while running hooks, so a modifier
-// must not block: doing so stalls both directions until it returns.
-type WebSocketMessageModifier interface {
-	RewriteWebSocketMessage(*Flow, *WebSocketMessage)
 }
 
 // BaseAddon do nothing
