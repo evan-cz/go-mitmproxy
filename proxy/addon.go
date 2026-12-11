@@ -51,8 +51,10 @@ type Addon interface {
 	// assign a new Content, of any length, or set Dropped to stop the message
 	// being forwarded. Hooks run in addon order, and each sees the changes
 	// made by the hooks before it; the relay forwards the message as the last
-	// hook leaves it. Hooks for the two directions of a connection run one at
-	// a time, so a slow hook delays messages in both directions.
+	// hook leaves it. To send a message of its own, a hook calls
+	// f.WebSocket.InjectToClient or InjectToServer; the hooks then run for
+	// that message too, with Injected set. Hooks for one connection run one
+	// at a time, so a slow hook delays messages in both directions.
 	WebSocketMessage(*Flow)
 	// When the WebSocket connection has ended. Both directions have stopped,
 	// so f.WebSocket.Messages holds every message the connection recorded.
