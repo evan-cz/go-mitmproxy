@@ -236,38 +236,47 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 	}
 
 	// The injector sends the messages addons inject, one at a time, in the
-	// order they were injected.
+	// order they were injected. It stops when the connection starts to
+	// close, leaving the messages still queued unrecorded.
 	injections := f.WebSocket.pendingInjections()
 	stopInjector := make(chan struct{})
 	injectorDone := make(chan struct{})
 	go func() {
 		defer close(injectorDone)
 		for {
-			// Stopping comes before a waiting message.
+			var injection webSocketInjection
 			select {
 			case <-stopInjector:
+				return
+			case injection = <-injections:
+			}
+
+			hookMu.Lock()
+			// The select may take a message although the injector has
+			// been told to stop, so check again before recording it.
+			select {
+			case <-stopInjector:
+				hookMu.Unlock()
 				return
 			default:
 			}
-			select {
-			case <-stopInjector:
+			content, dropped := h.processMessage(f, injection.msgType, injection.content, !injection.toClient, true)
+			hookMu.Unlock()
+			if dropped {
+				continue
+			}
+
+			peer, write := serverWS, writeServer
+			if injection.toClient {
+				peer, write = clientWS, writeClient
+			}
+			if err := write(injection.msgType, content); err != nil {
+				// Nothing more can be written to this peer. Close its
+				// connection, so that the direction reading from it
+				// stops and the relay ends.
+				log.Debugf("WebSocket inject: Write error: %v", err)
+				peer.Close()
 				return
-			case injection := <-injections:
-				hookMu.Lock()
-				content, dropped := h.processMessage(f, injection.msgType, injection.content, !injection.toClient, true)
-				hookMu.Unlock()
-				if dropped {
-					continue
-				}
-				write := writeServer
-				if injection.toClient {
-					write = writeClient
-				}
-				// A failed write means the connection is ending, which
-				// the direction reading from that peer reports.
-				if err := write(injection.msgType, content); err != nil {
-					log.Debugf("WebSocket inject: Write error: %v", err)
-				}
 			}
 		}
 	}()
@@ -345,6 +354,11 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 	// 等待任一方向出错或关闭
 	err := <-errChan
 
+	// The connection is closing, so tell the injector to stop after the
+	// message it is on, and refuse new injections.
+	close(stopInjector)
+	f.WebSocket.closeInjections()
+
 	// Wait for the other direction to stop too, so that WebSocketEnd sees
 	// every message that will ever be recorded. Stopping one direction
 	// closes the other direction's source, so this is normally quick. If
@@ -358,11 +372,8 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 		<-errChan
 	}
 
-	// Stop the injector too, for the same reason: refuse new injections,
-	// then wait for it to finish the message it is on. If that message is
-	// stuck in a write, close both connections to unblock it.
-	f.WebSocket.closeInjections()
-	close(stopInjector)
+	// Wait for the injector too, for the same reason. If the message it is
+	// on is stuck in a write, close both connections to unblock it.
 	select {
 	case <-injectorDone:
 	case <-time.After(webSocketEndWait):

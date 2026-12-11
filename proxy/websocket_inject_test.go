@@ -334,8 +334,9 @@ func TestWebSocketInjectQueueFull(t *testing.T) {
 	t.Cleanup(func() { webSocketInjectQueueSize = old })
 
 	// The relay cannot take a message from the queue for its hooks while
-	// this hook runs, apart from one it may already have taken. So of four
-	// messages, at most three are accepted.
+	// this hook runs, apart from one, which it may take at any moment. So
+	// the first two of four messages are accepted, and of the last two at
+	// most one is.
 	errs := make(chan error, 4)
 	injector := &injectOnAddon{trigger: "ping", inject: func(f *Flow) {
 		for i := 0; i < 4; i++ {
@@ -345,19 +346,94 @@ func TestWebSocketInjectQueueFull(t *testing.T) {
 	conn := dialMutationTest(t, pushThenRead(), injector)
 
 	send(t, conn, "ping")
-	var last error
+	full := 0
 	for i := 0; i < 4; i++ {
+		var err error
 		select {
-		case last = <-errs:
+		case err = <-errs:
 		case <-time.After(3 * time.Second):
 			t.Fatal("the hook did not finish: InjectToClient blocked")
 		}
-		if i < 2 && last != nil {
-			t.Fatalf("injection %d returned %v, want nil", i+1, last)
+		switch {
+		case err == nil:
+		case i >= 2 && errors.Is(err, ErrWebSocketInjectQueueFull):
+			full++
+		default:
+			t.Fatalf("injection %d returned %v", i+1, err)
 		}
 	}
-	if !errors.Is(last, ErrWebSocketInjectQueueFull) {
-		t.Fatalf("fourth injection returned %v, want ErrWebSocketInjectQueueFull", last)
+	if full == 0 {
+		t.Fatal("all four injections were accepted, want ErrWebSocketInjectQueueFull from the third or fourth")
+	}
+}
+
+// TestWebSocketInjectStopsWhenConnectionEnds checks that messages still
+// queued when the connection starts to close are discarded, not recorded or
+// passed to the hooks, even when the injector is stuck writing to a peer
+// that has stopped reading.
+func TestWebSocketInjectStopsWhenConnectionEnds(t *testing.T) {
+	// A server that does not read until released, so a large enough write
+	// to it blocks until then.
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+	server := func(conn *websocket.Conn) {
+		defer conn.Close()
+		<-release
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}
+	recorder := &recorderAddon{}
+	flows := newFlowAddon()
+	conn := dialMutationTest(t, server, recorder, flows)
+	f := waitFlow(t, flows.started)
+
+	big := make([]byte, 4<<20)
+	for i := 0; i < 20; i++ {
+		if err := f.WebSocket.InjectToServer(websocket.BinaryMessage, big); err != nil {
+			t.Fatalf("InjectToServer %d: %v", i+1, err)
+		}
+	}
+	// Wait for the injector to stop making progress: it is in a write.
+	seen := -1
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+		n := len(recorder.get())
+		if n > 0 && n == seen {
+			break
+		}
+		seen = n
+	}
+	if seen < 1 || seen >= 20 {
+		t.Fatalf("the injector handled %d of 20 messages, want it stuck part way", seen)
+	}
+
+	// Close the client and wait for the relay to notice, which is when it
+	// starts refusing injections. Only then let the stuck write finish.
+	conn.Close()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if err := f.WebSocket.InjectToServer(websocket.TextMessage, nil); errors.Is(err, ErrWebSocketClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("injections were still accepted 3s after the client closed")
+		}
+	}
+	releaseServer()
+	waitFlow(t, flows.ended)
+
+	if got := len(recorder.get()); got != seen {
+		t.Fatalf("hooks ran for %d injected messages, want the %d from before the connection closed", got, seen)
+	}
+	if got := len(f.WebSocket.Messages); got != seen {
+		t.Fatalf("flow recorded %d messages, want %d", got, seen)
+	}
+	if err := f.WebSocket.InjectToServer(websocket.TextMessage, nil); !errors.Is(err, ErrWebSocketClosed) {
+		t.Fatalf("InjectToServer after end returned %v, want ErrWebSocketClosed", err)
 	}
 }
 

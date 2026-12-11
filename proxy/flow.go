@@ -258,8 +258,8 @@ func (wsData *WebSocketData) addMessage(msgType int, content []byte, fromClient,
 // the message and returns, so it is safe to call from a hook. Injected
 // messages reach their hooks, and then each peer, in the order they were
 // injected. Where they fall among the messages the peers send is not
-// defined. A queued message is discarded if the connection ends before its
-// hooks run.
+// defined. A message still queued when the connection starts to close is
+// discarded: it is not recorded and no hook runs for it.
 //
 // It returns ErrWebSocketClosed once the connection has ended, and
 // ErrWebSocketInjectQueueFull when too many injected messages are waiting.
@@ -278,19 +278,19 @@ func (wsData *WebSocketData) inject(msgType int, content []byte, toClient bool) 
 	if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
 		return fmt.Errorf("cannot inject websocket message type %d: only text and binary messages", msgType)
 	}
-	injection := webSocketInjection{msgType: msgType, content: append([]byte(nil), content...), toClient: toClient}
-
 	wsData.mu.Lock()
 	defer wsData.mu.Unlock()
 	if wsData.injections == nil {
 		return ErrWebSocketClosed
 	}
-	select {
-	case wsData.injections <- injection:
-		return nil
-	default:
+	// Only inject adds to the queue, and it does so holding mu, so the room
+	// seen here is still there for the send below. Checking first saves
+	// copying content that would be thrown away.
+	if len(wsData.injections) == cap(wsData.injections) {
 		return ErrWebSocketInjectQueueFull
 	}
+	wsData.injections <- webSocketInjection{msgType: msgType, content: append([]byte(nil), content...), toClient: toClient}
+	return nil
 }
 
 // closeInjections makes later injections fail and discards the queued ones.
