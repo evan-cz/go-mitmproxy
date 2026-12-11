@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	uuid "github.com/google/uuid"
+	"github.com/gorilla/websocket"
 )
 
 // flow http request
@@ -159,8 +161,9 @@ type WebSocketMessage struct {
 	// Dropped, when a WebSocketMessage hook sets it, stops the relay from
 	// forwarding the message. The message stays recorded.
 	Dropped bool
-	// Injected marks a message that the proxy created rather than received
-	// from a peer. Messages received from a peer have it false.
+	// Injected marks a message that an addon created with InjectToClient or
+	// InjectToServer, rather than one received from a peer. Setting it does
+	// not send anything.
 	Injected bool
 }
 
@@ -192,6 +195,26 @@ func newWebSocketMessage(msgType int, content []byte, fromClient bool) *WebSocke
 	}
 }
 
+// ErrWebSocketClosed is returned when a message is injected into a WebSocket
+// connection that has ended, or into a WebSocketData that no connection uses.
+var ErrWebSocketClosed = errors.New("websocket connection is closed")
+
+// ErrWebSocketInjectQueueFull is returned when a message is injected while
+// too many injected messages are still waiting for their hooks. The caller
+// can try again later.
+var ErrWebSocketInjectQueueFull = errors.New("websocket inject queue is full")
+
+// webSocketInjectQueueSize is how many injected messages can wait for their
+// hooks on one connection. A variable so tests can shorten it.
+var webSocketInjectQueueSize = 256
+
+// webSocketInjection is a message waiting to be injected.
+type webSocketInjection struct {
+	msgType  int
+	content  []byte
+	toClient bool
+}
+
 type WebSocketData struct {
 	// Messages records every WebSocket message of the flow. Once its hooks
 	// have run, a message's Content is what was forwarded, unless Dropped is
@@ -199,22 +222,90 @@ type WebSocketData struct {
 	Messages []*WebSocketMessage
 
 	mu sync.Mutex
+	// injections holds the messages waiting to be injected. It is nil when
+	// no connection will send them: before the relay sets the data up, and
+	// after the connection has ended.
+	injections chan webSocketInjection
 }
 
 func newWebSocketData() *WebSocketData {
 	return &WebSocketData{
-		Messages: make([]*WebSocketMessage, 0),
+		Messages:   make([]*WebSocketMessage, 0),
+		injections: make(chan webSocketInjection, webSocketInjectQueueSize),
 	}
 }
 
 // addMessage records a new message and returns it, so that the relay can
 // forward the message as the hooks leave it.
-func (wsData *WebSocketData) addMessage(msgType int, content []byte, fromClient bool) *WebSocketMessage {
+func (wsData *WebSocketData) addMessage(msgType int, content []byte, fromClient, injected bool) *WebSocketMessage {
 	msg := newWebSocketMessage(msgType, content, fromClient)
+	msg.Injected = injected
 	wsData.mu.Lock()
 	defer wsData.mu.Unlock()
 	wsData.Messages = append(wsData.Messages, msg)
 	return msg
+}
+
+// InjectToClient sends the client a message that the server did not send.
+// msgType is websocket.TextMessage or websocket.BinaryMessage.
+//
+// The message is recorded in Messages with Injected set and FromClient
+// false, and the WebSocketMessage hooks run for it, so a hook can change or
+// drop it as it can a received message. A hook that injects in answer to
+// messages should skip those with Injected set, or it will answer its own.
+//
+// InjectToClient does not wait for any of that: it copies content, queues
+// the message and returns, so it is safe to call from a hook. Injected
+// messages reach their hooks, and then each peer, in the order they were
+// injected. Where they fall among the messages the peers send is not
+// defined. A queued message is discarded if the connection ends before its
+// hooks run.
+//
+// It returns ErrWebSocketClosed once the connection has ended, and
+// ErrWebSocketInjectQueueFull when too many injected messages are waiting.
+func (wsData *WebSocketData) InjectToClient(msgType int, content []byte) error {
+	return wsData.inject(msgType, content, true)
+}
+
+// InjectToServer sends the server a message that the client did not send.
+// The message is recorded with FromClient true. In every other way it
+// behaves as InjectToClient does.
+func (wsData *WebSocketData) InjectToServer(msgType int, content []byte) error {
+	return wsData.inject(msgType, content, false)
+}
+
+func (wsData *WebSocketData) inject(msgType int, content []byte, toClient bool) error {
+	if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
+		return fmt.Errorf("cannot inject websocket message type %d: only text and binary messages", msgType)
+	}
+	injection := webSocketInjection{msgType: msgType, content: append([]byte(nil), content...), toClient: toClient}
+
+	wsData.mu.Lock()
+	defer wsData.mu.Unlock()
+	if wsData.injections == nil {
+		return ErrWebSocketClosed
+	}
+	select {
+	case wsData.injections <- injection:
+		return nil
+	default:
+		return ErrWebSocketInjectQueueFull
+	}
+}
+
+// closeInjections makes later injections fail and discards the queued ones.
+func (wsData *WebSocketData) closeInjections() {
+	wsData.mu.Lock()
+	defer wsData.mu.Unlock()
+	wsData.injections = nil
+}
+
+// pendingInjections returns the queue the relay takes injected messages
+// from.
+func (wsData *WebSocketData) pendingInjections() <-chan webSocketInjection {
+	wsData.mu.Lock()
+	defer wsData.mu.Unlock()
+	return wsData.injections
 }
 
 // SSEEvent represents a single Server-Sent Event

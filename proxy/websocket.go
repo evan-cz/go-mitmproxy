@@ -192,15 +192,15 @@ func (h *webSocketHandler) handle(serverConn, clientConn net.Conn, f *Flow) erro
 // can shorten it.
 var webSocketEndWait = 5 * time.Second
 
-// processMessage records a message and runs the WebSocketMessage hooks for
-// it, in addon order. A hook can change the recorded message's Content or set
-// Dropped. It returns the content to forward and whether the message was
-// dropped, as the last hook left them.
+// processMessage records a message, received or injected, and runs the
+// WebSocketMessage hooks for it, in addon order. A hook can change the
+// recorded message's Content or set Dropped. It returns the content to
+// forward and whether the message was dropped, as the last hook left them.
 //
 // The caller must hold hookMu, so a hook changing a message never races a
-// hook for the other direction reading it.
-func (h *webSocketHandler) processMessage(f *Flow, msgType int, msg []byte, fromClient bool) (content []byte, dropped bool) {
-	wsMsg := f.WebSocket.addMessage(msgType, msg, fromClient)
+// hook for another message reading it.
+func (h *webSocketHandler) processMessage(f *Flow, msgType int, msg []byte, fromClient, injected bool) (content []byte, dropped bool) {
+	wsMsg := f.WebSocket.addMessage(msgType, msg, fromClient, injected)
 	for _, addon := range h.proxy.Addons {
 		addon.WebSocketMessage(f)
 	}
@@ -215,10 +215,62 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 		}
 	}()
 
-	// hookMu makes the two directions take turns recording a message and
-	// running its hooks, so a hook always sees its own message as the last
-	// one in f.WebSocket.Messages. Network reads and writes stay outside it.
+	// hookMu makes the two directions and the injector take turns recording
+	// a message and running its hooks, so a hook always sees its own message
+	// as the last one in f.WebSocket.Messages. Network reads and writes stay
+	// outside it.
 	var hookMu sync.Mutex
+
+	// A connection allows one writer at a time, and the injector writes to
+	// both connections alongside the two directions.
+	var clientWriteMu, serverWriteMu sync.Mutex
+	writeClient := func(msgType int, content []byte) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		return clientWS.WriteMessage(msgType, content)
+	}
+	writeServer := func(msgType int, content []byte) error {
+		serverWriteMu.Lock()
+		defer serverWriteMu.Unlock()
+		return serverWS.WriteMessage(msgType, content)
+	}
+
+	// The injector sends the messages addons inject, one at a time, in the
+	// order they were injected.
+	injections := f.WebSocket.pendingInjections()
+	stopInjector := make(chan struct{})
+	injectorDone := make(chan struct{})
+	go func() {
+		defer close(injectorDone)
+		for {
+			// Stopping comes before a waiting message.
+			select {
+			case <-stopInjector:
+				return
+			default:
+			}
+			select {
+			case <-stopInjector:
+				return
+			case injection := <-injections:
+				hookMu.Lock()
+				content, dropped := h.processMessage(f, injection.msgType, injection.content, !injection.toClient, true)
+				hookMu.Unlock()
+				if dropped {
+					continue
+				}
+				write := writeServer
+				if injection.toClient {
+					write = writeClient
+				}
+				// A failed write means the connection is ending, which
+				// the direction reading from that peer reports.
+				if err := write(injection.msgType, content); err != nil {
+					log.Debugf("WebSocket inject: Write error: %v", err)
+				}
+			}
+		}
+	}()
 
 	errChan := make(chan error, 2)
 
@@ -226,7 +278,7 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 	go func() {
 		defer func() {
 			// 优雅关闭服务器连接
-			serverWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			writeServer(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 			serverWS.Close()
 		}()
 
@@ -243,12 +295,12 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 			}
 
 			hookMu.Lock()
-			content, dropped := h.processMessage(f, msgType, msg, true)
+			content, dropped := h.processMessage(f, msgType, msg, true, false)
 			hookMu.Unlock()
 			if dropped {
 				continue
 			}
-			if err := serverWS.WriteMessage(msgType, content); err != nil {
+			if err := writeServer(msgType, content); err != nil {
 				log.Errorf("Client -> Server: Write error: %v", err)
 				errChan <- err
 				return
@@ -260,7 +312,7 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 	go func() {
 		defer func() {
 			// 优雅关闭客户端连接
-			clientWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			writeClient(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 			clientWS.Close()
 		}()
 
@@ -277,12 +329,12 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 			}
 
 			hookMu.Lock()
-			content, dropped := h.processMessage(f, msgType, msg, false)
+			content, dropped := h.processMessage(f, msgType, msg, false, false)
 			hookMu.Unlock()
 			if dropped {
 				continue
 			}
-			if err := clientWS.WriteMessage(msgType, content); err != nil {
+			if err := writeClient(msgType, content); err != nil {
 				log.Errorf("Server -> Client: Write error: %v", err)
 				errChan <- err
 				return
@@ -304,6 +356,19 @@ func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f
 		clientWS.Close()
 		serverWS.Close()
 		<-errChan
+	}
+
+	// Stop the injector too, for the same reason: refuse new injections,
+	// then wait for it to finish the message it is on. If that message is
+	// stuck in a write, close both connections to unblock it.
+	f.WebSocket.closeInjections()
+	close(stopInjector)
+	select {
+	case <-injectorDone:
+	case <-time.After(webSocketEndWait):
+		clientWS.Close()
+		serverWS.Close()
+		<-injectorDone
 	}
 
 	// 如果是正常关闭（nil），返回 nil
