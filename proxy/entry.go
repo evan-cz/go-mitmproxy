@@ -121,11 +121,13 @@ func (c *wrapServerConn) Close() error {
 		addon.ServerDisconnected(c.connCtx)
 	}
 
-	if !c.connCtx.ClientConn.Tls {
-		c.connCtx.ClientConn.Conn.(*wrapClientConn).Conn.(*net.TCPConn).CloseRead()
-	} else {
-		// if keep-alive connection close
-		if c.connCtx.serverConnClosed() {
+	// With a request in flight, the attacker ends the client connection
+	// once the response is done (see upstreamClosedDuringRequest).
+	if c.connCtx.serverConnClosed() {
+		if !c.connCtx.ClientConn.Tls {
+			c.connCtx.stopClientReads()
+		} else {
+			// if keep-alive connection close
 			c.connCtx.ClientConn.Conn.Close()
 		}
 	}

@@ -121,10 +121,22 @@ func (connCtx *ConnContext) serverConnClosed() bool {
 	return !connCtx.closeAfterResponse
 }
 
+// upstreamClosedDuringRequest reports whether the upstream connection closed
+// while a request was in flight, and the response did not already tell the
+// client that the connection ends. If it did, the HTTP server closes the client
+// connection after the response; closing it any sooner can reset a client that
+// is still sending the request body, before it reads the response.
 func (connCtx *ConnContext) upstreamClosedDuringRequest() bool {
 	connCtx.reqMu.Lock()
 	defer connCtx.reqMu.Unlock()
-	return connCtx.serverClosed
+	return connCtx.serverClosed && !connCtx.closeAfterResponse
+}
+
+// stopClientReads shuts down reading from a plain HTTP client connection. The
+// HTTP server then closes the connection once its next read ends, after any
+// response in progress.
+func (connCtx *ConnContext) stopClientReads() {
+	connCtx.ClientConn.Conn.(*wrapClientConn).Conn.(*net.TCPConn).CloseRead()
 }
 
 func newConnContext(c net.Conn, proxy *Proxy) *ConnContext {

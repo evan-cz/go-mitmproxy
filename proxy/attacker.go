@@ -549,8 +549,12 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 	f.ConnContext.beginRequest()
 	defer func() {
 		f.ConnContext.endRequest()
-		if f.Stream && f.ConnContext.upstreamClosedDuringRequest() {
-			f.ConnContext.ClientConn.Conn.Close()
+		if f.ConnContext.upstreamClosedDuringRequest() {
+			if !f.ConnContext.ClientConn.Tls {
+				f.ConnContext.stopClientReads()
+			} else if f.Stream {
+				f.ConnContext.ClientConn.Conn.Close()
+			}
 		}
 	}()
 
